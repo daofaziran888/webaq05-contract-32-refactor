@@ -15,6 +15,7 @@
       <p>交付对象 {{ copy.counterparty }}</p>
       <ContractSections :sections="copy.sections" />
       <button class="btn primary" type="button" :disabled="busy" @click="confirm">下载收件回执</button>
+      <label class="reader-field">核验已有回执 <input type="file" accept="application/json,.json" :disabled="busy" @change="checkReceipt" /></label>
       <form class="reply-form" @submit.prevent="returnEdit">
         <h4>回传修订</h4>
         <label>拟修改段落
@@ -33,7 +34,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import ContractSections from '@/components/ContractSections.vue'
-import { downloadJson, makeReceipt, makeReturnedEdit, readCopy, readDispatchFile } from '@/domain/material-circulation'
+import { downloadJson, makeReceipt, makeReturnedEdit, readCopy, readDispatchFile, verifyReceipt } from '@/domain/material-circulation'
 import type { Copy } from '@/domain/material-circulation'
 
 const copy = ref<Copy | null>(null)
@@ -110,6 +111,24 @@ async function confirm() {
     }
   } catch (error) {
     if (request === selection) message.value = error instanceof Error ? error.message : '收件回执无法生成'
+  } finally {
+    busy.value = false
+  }
+}
+async function checkReceipt(event: Event) {
+  const target = event.target as HTMLInputElement
+  const file = target.files?.[0]
+  const selected = copy.value
+  if (!selected || !file) return
+  const request = selection
+  busy.value = true
+  target.value = ''
+  try {
+    if (file.size > 8192) throw new Error('收件回执文件超过 8 KiB')
+    const receipt = await verifyReceipt(await file.text(), selected)
+    if (request === selection) message.value = `回执与交付件一致，实收时间 ${receipt.acknowledgedAt}。`
+  } catch (error) {
+    if (request === selection) message.value = error instanceof Error ? error.message : '回执无法核对'
   } finally {
     busy.value = false
   }

@@ -205,13 +205,30 @@ async function copyDigest(copy: Copy): Promise<string> {
 
 export function recordReceipt(docket: Docket, receipt: Receipt) {
   const delivery = findDelivery(docket, receipt.reference)
-  if (delivery.archivedAt) throw new Error('该签发件已经归档')
   if (delivery.receipt) {
-    if (delivery.receipt.acknowledgedAt !== receipt.acknowledgedAt) throw new Error('该签发件已有收件回执')
+    // 同一张回执重复登记（含归档后不同账号重交）：保持首次领取记录，不重复交档
+    const same = delivery.receipt.copyDigest === receipt.copyDigest &&
+      delivery.receipt.acknowledgedAt === receipt.acknowledgedAt
+    if (!same) throw new Error('该签发件已有收件回执')
     return
   }
+  if (delivery.archivedAt) throw new Error('该签发件已经归档')
   delivery.receipt = receipt
   delivery.acknowledgedAt = receipt.acknowledgedAt
+}
+
+export async function verifyArchivedReceipt(docket: Docket, input: string): Promise<Receipt> {
+  const raw = parseDocument(input, '收件回执')
+  const delivery = docket.deliveries.find(item => item.copy.reference === raw.reference)
+  if (!delivery) throw new Error('该回执没有对应的签发件')
+  if (!delivery.archivedAt) throw new Error('该签发件尚未归档，请在签发记录里核对')
+  const kept = delivery.receipt
+  if (!kept) throw new Error('该档案没有留存实际收件凭据，无法独立核对')
+  if (kept.copyDigest !== await copyDigest(delivery.copy)) throw new Error('档案留存的凭据与交付件正文不符')
+  if (raw.copyDigest !== kept.copyDigest || raw.acknowledgedAt !== kept.acknowledgedAt) {
+    throw new Error('该回执与档案留存的收件凭据不一致')
+  }
+  return { reference: kept.reference, copyDigest: kept.copyDigest, acknowledgedAt: kept.acknowledgedAt }
 }
 
 function replyFields(copy: Copy, sectionId: unknown, replacement: unknown) {
@@ -272,14 +289,54 @@ export function registerDispatch(docket: Docket, id: string, references: string[
   docket.dispatches.push({ id, recipient, references: copies.map(copy => copy.reference), createdAt: date })
 }
 
-export function downloadDispatch(docket: Docket, id: string) {
+export type DispatchFile = { batch: string; recipient: string; copies: Copy[] }
+
+export function dispatchFile(docket: Docket, id: string): DispatchFile {
   const dispatch = docket.dispatches.find(item => item.id === id)
   if (!dispatch) throw new Error('交接批次不存在')
   const copies = dispatch.references.map(reference => findDelivery(docket, reference).copy)
-  downloadJson({ batch: dispatch.id, recipient: dispatch.recipient, copies }, `${dispatch.id}-dispatch.json`)
+  return { batch: dispatch.id, recipient: dispatch.recipient, copies }
 }
 
-type DispatchFile = { batch: string; recipient: string; copies: Copy[] }
+export function downloadDispatch(docket: Docket, id: string) {
+  const file = dispatchFile(docket, id)
+  downloadJson(file, `${file.batch}-dispatch.json`)
+}
+
+export async function verifyDispatchReceipt(input: string, dispatch: DispatchFile): Promise<Receipt> {
+  const raw = parseDocument(input, '收件回执')
+  const copy = dispatch.copies.find(item => item.reference === raw.reference)
+  if (!copy) throw new Error('该回执不在这个交接包里')
+  return verifyReceipt(input, copy)
+}
+
+export type DispatchClaim = { reference: string; acknowledgedAt: string | null; receipt: Receipt | null }
+
+export function dispatchClaims(docket: Docket, id: string): { dispatch: Dispatch; claims: DispatchClaim[]; closed: boolean } {
+  const dispatch = docket.dispatches.find(item => item.id === id)
+  if (!dispatch) throw new Error('交接批次不存在')
+  const claims = dispatch.references.map(reference => {
+    const delivery = findDelivery(docket, reference)
+    return { reference, acknowledgedAt: delivery.acknowledgedAt, receipt: delivery.receipt ?? null }
+  })
+  // 整批结案以每份都留存实际收件凭据为准，与归档详情读同一份台账记录
+  return { dispatch, claims, closed: claims.every(claim => claim.receipt !== null) }
+}
+
+export function appendToDispatch(docket: Docket, id: string, references: string[]) {
+  const dispatch = docket.dispatches.find(item => item.id === id)
+  if (!dispatch) throw new Error('交接批次不存在')
+  if (!references.length) throw new Error('请选择要补入的签发件')
+  const copies = [...new Set(references)].map(reference => findDelivery(docket, reference).copy)
+  if (copies.some(copy => copy.counterparty !== dispatch.recipient)) throw new Error('请将不同交付对象分开交接')
+  const known = new Set(dispatch.references)
+  for (const copy of copies) {
+    if (known.has(copy.reference)) continue // 已在包内的不再交第二次
+    if (known.size >= 20) throw new Error('交接包最多装 20 份签发件')
+    known.add(copy.reference)
+    dispatch.references.push(copy.reference)
+  }
+}
 
 export function readDispatchFile(input: string): DispatchFile {
   const raw = parseDocument(input, '合同交接包', 2 * 1024 * 1024)

@@ -62,14 +62,37 @@
       <article v-if="delivery" aria-label="交付件">
         <p>{{ delivery.copy.reference }} · {{ delivery.copy.counterparty }}</p>
         <ContractSections :sections="delivery.copy.sections" />
-        <p v-if="delivery.acknowledgedAt">已登记收件回执<span v-if="delivery.receipt">（文件已核对）</span></p>
+        <p v-if="delivery.acknowledgedAt">
+          已登记收件回执<span v-if="delivery.receipt">（文件已核对，实收时间 {{ delivery.receipt.acknowledgedAt }}）</span>
+        </p>
         <p v-if="delivery.archivedAt">已归档</p>
         <div class="desk-actions">
           <button class="btn" type="button" @click="downloadCopy(delivery.copy)">下载交付件</button>
           <button class="btn" type="button" :disabled="!!delivery.acknowledgedAt" @click="markReceived">手工登记收件回执</button>
-          <label>核对收件回执文件 <input type="file" accept="application/json,.json" :disabled="!!delivery.archivedAt" @change="checkReceiptFile" /></label>
+          <label>核对收件回执文件 <input type="file" accept="application/json,.json" @change="checkReceiptFile" /></label>
           <button class="btn" type="button" :disabled="!delivery.acknowledgedAt || !!delivery.archivedAt" @click="markArchived">归档交付件</button>
         </div>
+      </article>
+    </section>
+    <section class="desk-panel" aria-labelledby="archive-detail-title">
+      <h3 id="archive-detail-title">归档详情</h3>
+      <label v-if="archivedDeliveries.length" class="desk-field">归档交付件
+        <select v-model="archiveKey">
+          <option value="">请选择归档交付件</option>
+          <option v-for="item in archivedDeliveries" :key="item.copy.reference" :value="item.copy.reference">
+            {{ item.copy.reference }} · {{ item.copy.counterparty }}
+          </option>
+        </select>
+      </label>
+      <p v-else>还没有已归档的交付件。</p>
+      <article v-if="archivedDelivery" aria-label="归档详情">
+        <p>{{ archivedDelivery.copy.reference }} · 归档时间 {{ archivedDelivery.archivedAt }}</p>
+        <p v-if="archivedDelivery.receipt">
+          首次领取（实收）时间 {{ archivedDelivery.receipt.acknowledgedAt }} · 回执摘要 {{ archivedDelivery.receipt.copyDigest.slice(0, 16) }}…
+        </p>
+        <p v-else>该档案未留存实际收件凭据，无法独立核对。</p>
+        <ContractSections :sections="archivedDelivery.copy.sections" />
+        <label>核对留存的收件凭据 <input type="file" accept="application/json,.json" :disabled="!archivedDelivery.receipt" @change="checkArchivedReceipt" /></label>
       </article>
     </section>
     <section class="desk-panel" aria-labelledby="dispatch-title">
@@ -86,11 +109,39 @@
       </form>
       <p v-else>签发后可将多份材料整理为一个交接包。</p>
       <ul class="reply-list">
-        <li v-for="item in docket.dispatches" :key="item.id">
-          {{ item.id }} · {{ item.recipient }} · {{ item.references.length }} 份
-          <button class="btn" type="button" @click="exportDispatch(item.id)">下载交接包</button>
+        <li v-for="board in dispatchBoards" :key="board.dispatch.id">
+          <p>
+            {{ board.dispatch.id }} · {{ board.dispatch.recipient }} · {{ board.claims.length }} 份
+            · {{ board.closed ? '已结案' : '待补齐' }}
+            <button class="btn" type="button" @click="exportDispatch(board.dispatch.id)">下载交接包</button>
+          </p>
+          <ul>
+            <li v-for="claim in board.claims" :key="claim.reference">
+              {{ claim.reference }} · {{ claim.receipt ? `实收 ${claim.receipt.acknowledgedAt}` : '待领取' }}
+            </li>
+          </ul>
+          <div v-if="appendable(board.dispatch).length" class="desk-actions">
+            <label>补入签发件
+              <select v-model="appendChoices[board.dispatch.id]">
+                <option value="">请选择签发件</option>
+                <option v-for="copy in appendable(board.dispatch)" :key="copy.reference" :value="copy.reference">
+                  {{ copy.reference }}
+                </option>
+              </select>
+            </label>
+            <button class="btn" type="button" :disabled="!appendChoices[board.dispatch.id]" @click="appendDispatch(board.dispatch.id)">补入交接包</button>
+          </div>
         </li>
       </ul>
+      <div v-if="docket.dispatches.length" class="desk-actions">
+        <label>交接包回执核对
+          <select v-model="dispatchCheckId">
+            <option value="">请选择交接批次</option>
+            <option v-for="item in docket.dispatches" :key="item.id" :value="item.id">{{ item.id }}</option>
+          </select>
+        </label>
+        <label>收件回执文件 <input type="file" accept="application/json,.json" :disabled="!dispatchCheckId" @change="checkDispatchReceipt" /></label>
+      </div>
     </section>
     <section v-if="delivery" class="desk-panel" aria-labelledby="reply-title">
       <h3 id="reply-title">办理修订回传</h3>
@@ -111,16 +162,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { listRows } from '@/data/local-store'
 import ContractSections from '@/components/ContractSections.vue'
 import {
-  acknowledge, archiveCopy, counterpartySections, createRevisedPacket, downloadCopy, downloadDispatch, issue, loadDocket,
-  packetKey, readPacket, recordReceipt, register, registerDispatch, returnForChange, samplePacket, saveReturnedEdit, updateDocket,
-  verifyReceipt, verifyReturnedEdit,
+  acknowledge, appendToDispatch, archiveCopy, counterpartySections, createRevisedPacket, dispatchClaims, dispatchFile,
+  downloadCopy, downloadDispatch, issue, loadDocket, packetKey, readPacket, recordReceipt, register, registerDispatch,
+  returnForChange, samplePacket, saveReturnedEdit, updateDocket, verifyArchivedReceipt, verifyDispatchReceipt, verifyReceipt,
+  verifyReturnedEdit,
 } from '@/domain/material-circulation'
-import type { Docket, ReturnedEdit } from '@/domain/material-circulation'
+import type { Copy, Dispatch, Docket, ReturnedEdit } from '@/domain/material-circulation'
 
 const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [] })
 const route = useRoute()
@@ -129,11 +181,17 @@ const message = ref('')
 const reason = ref('')
 const reviewKey = ref('')
 const deliveryKey = ref('')
+const archiveKey = ref('')
 const dispatchId = ref('')
+const dispatchCheckId = ref('')
 const dispatchReferences = ref<string[]>([])
+const appendChoices = reactive<Record<string, string>>({})
 const current = computed(() => docket.value.reviews.find(review => packetKey(review.packet) === reviewKey.value))
 const visibleSections = computed(() => current.value ? counterpartySections(current.value.packet) : [])
 const delivery = computed(() => docket.value.deliveries.find(item => item.copy.reference === deliveryKey.value))
+const archivedDeliveries = computed(() => docket.value.deliveries.filter(item => item.archivedAt))
+const archivedDelivery = computed(() => archivedDeliveries.value.find(item => item.copy.reference === archiveKey.value))
+const dispatchBoards = computed(() => docket.value.dispatches.map(dispatch => dispatchClaims(docket.value, dispatch.id)))
 
 const replies = computed(() => docket.value.replies.filter(item => item.edit.reference === deliveryKey.value))
 
@@ -279,6 +337,52 @@ function exportDispatch(id: string) {
     downloadDispatch(loadDocket(localStorage), id)
   } catch (error) {
     message.value = error instanceof Error ? error.message : '交接包无法下载'
+  }
+}
+
+function appendable(dispatch: Dispatch): Copy[] {
+  return docket.value.deliveries
+    .map(item => item.copy)
+    .filter(copy => copy.counterparty === dispatch.recipient && !dispatch.references.includes(copy.reference))
+}
+
+function appendDispatch(id: string) {
+  const reference = appendChoices[id]
+  if (!reference) return
+  if (change(data => appendToDispatch(data, id, [reference]), '签发件已补入交接包。')) {
+    appendChoices[id] = ''
+  }
+}
+
+async function checkDispatchReceipt(event: Event) {
+  const target = event.target as HTMLInputElement
+  const file = target.files?.[0]
+  const id = dispatchCheckId.value
+  if (!file || !id) return
+  try {
+    if (file.size > 8192) throw new Error('收件回执文件超过 8 KiB')
+    const receipt = await verifyDispatchReceipt(await file.text(), dispatchFile(loadDocket(localStorage), id))
+    change(data => recordReceipt(data, receipt), `交接包回执已核对：${receipt.reference} 实收 ${receipt.acknowledgedAt}。`)
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : '交接包回执无法核对'
+  } finally {
+    target.value = ''
+  }
+}
+
+async function checkArchivedReceipt(event: Event) {
+  const target = event.target as HTMLInputElement
+  const file = target.files?.[0]
+  if (!file) return
+  try {
+    if (file.size > 8192) throw new Error('收件回执文件超过 8 KiB')
+    const receipt = await verifyArchivedReceipt(loadDocket(localStorage), await file.text())
+    if (receipt.reference !== archiveKey.value) throw new Error('该回执对应另一份签发件，请切换选择')
+    message.value = `归档凭据核对一致：首次领取（实收）时间 ${receipt.acknowledgedAt}。`
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : '收件凭据无法核对'
+  } finally {
+    target.value = ''
   }
 }
 
